@@ -49,7 +49,7 @@ function clean(d) {
   const o = { ...d };
   delete o.s; delete o.h;
   o.v = Number.isFinite(o.v) ? o.v | 0 : 0;
-  if (JSON.stringify(o).length > 20000) return null;
+  if (JSON.stringify(o).length > 400000) return null;
   return o;
 }
 
@@ -90,6 +90,11 @@ export class Accounts extends DurableObject {
       return json({ t, d: a.d });
     }
 
+    if (path === "/api/verify") {
+      const ok = a && typeof b.t === "string" && (a.tk || []).includes(b.t);
+      return json({ ok: !!ok }, ok ? 200 : 401);
+    }
+
     if (path === "/api/save") {
       if (!a || typeof b.t !== "string" || !(a.tk || []).includes(b.t)) return json({ e: "bad token" }, 401);
       const d = clean(b.d);
@@ -122,13 +127,13 @@ export class Social extends DurableObject {
 
     if (m.t === "hello") {
       if (!NAME.test(m.n) || typeof m.k !== "string" || m.k.length < 16 || m.k.length > 80) return ws.close(1008, "bad hello");
-      const key = "tok:" + m.n;
-      const tok = await this.ctx.storage.get(key);
-      if (tok && tok !== m.k) {
-        ws.send(JSON.stringify({ t: "err", m: "that username is already claimed by someone else" }));
-        return ws.close(1008, "name taken");
+      // the login token from /api/login or /api/signup proves this connection owns the name
+      const chk = await this.env.ACCOUNTS.get(this.env.ACCOUNTS.idFromName("main")).fetch(
+        new Request("https://accounts/api/verify", { method: "POST", body: JSON.stringify({ n: m.n, t: m.k }) }));
+      if (!chk.ok) {
+        ws.send(JSON.stringify({ t: "err", m: "login expired - log out and log in again" }));
+        return ws.close(1008, "auth");
       }
-      if (!tok) await this.ctx.storage.put(key, m.k);
       for (const o of this.ctx.getWebSockets()) // one connection per name
         if (o !== ws && o.deserializeAttachment()?.n === m.n) { try { o.close(1000, "replaced"); } catch {} }
       ws.serializeAttachment({ n: m.n, srv: "", sn: "" });
