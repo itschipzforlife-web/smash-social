@@ -12,9 +12,96 @@ export default {
         return new Response("expected websocket", { status: 426 });
       return env.SOCIAL.get(env.SOCIAL.idFromName("main")).fetch(req);
     }
+    if (url.pathname.startsWith("/api/")) {
+      const cors = {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "POST, OPTIONS",
+        "access-control-allow-headers": "content-type",
+      };
+      if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+      if (req.method !== "POST" || !["/api/signup", "/api/login", "/api/save"].includes(url.pathname))
+        return new Response("not found", { status: 404, headers: cors });
+      const r = await env.ACCOUNTS.get(env.ACCOUNTS.idFromName("main")).fetch(req);
+      const h = new Headers(r.headers);
+      for (const k in cors) h.set(k, cors[k]);
+      return new Response(r.body, { status: r.status, headers: h });
+    }
     return new Response("smash-social ok");
   },
 };
+
+// ---- accounts: username + password, saved on the server so any browser can log in ----
+const json = (o, status = 200) =>
+  new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json" } });
+
+async function pbkdf2(pw, salt) {
+  const e = new TextEncoder();
+  const k = await crypto.subtle.importKey("raw", e.encode(pw), "PBKDF2", false, ["deriveBits"]);
+  const b = await crypto.subtle.deriveBits({ name: "PBKDF2", salt: e.encode(salt), iterations: 100000, hash: "SHA-256" }, k, 256);
+  return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+const rand = () => [...crypto.getRandomValues(new Uint8Array(24))].map((x) => x.toString(16).padStart(2, "0")).join("");
+
+function clean(d) {
+  if (!d || typeof d !== "object") return null;
+  if (!Number.isFinite(d.money) || d.money < 0 || !Array.isArray(d.own) || d.own.length > 60) return null;
+  if (!d.own.every((x) => typeof x === "string" && x.length < 40)) return null;
+  const o = { ...d };
+  delete o.s; delete o.h;
+  o.v = Number.isFinite(o.v) ? o.v | 0 : 0;
+  if (JSON.stringify(o).length > 20000) return null;
+  return o;
+}
+
+export class Accounts extends DurableObject {
+  async fetch(req) {
+    const path = new URL(req.url).pathname;
+    let b;
+    try { b = await req.json(); } catch { return json({ e: "bad request" }, 400); }
+    const n = typeof b.n === "string" ? b.n : "";
+    if (!NAME.test(n)) return json({ e: "Username: 3-16 letters, numbers or _" }, 400);
+    const key = "acc:" + n;
+    const a = await this.ctx.storage.get(key);
+
+    if (path === "/api/signup") {
+      if (typeof b.p !== "string" || b.p.length < 4 || b.p.length > 100) return json({ e: "Password needs at least 4 characters" }, 400);
+      if (a) return json({ e: "That username is taken" }, 409);
+      const d = clean(b.d);
+      if (!d) return json({ e: "bad account data" }, 400);
+      const salt = rand(), t = rand();
+      await this.ctx.storage.put(key, { salt, hash: await pbkdf2(b.p, salt), tk: [t], d, fail: 0, lock: 0 });
+      return json({ t, d });
+    }
+
+    if (path === "/api/login") {
+      if (!a) return json({ e: "nouser" }, 404);
+      if (typeof b.p !== "string" || b.p.length > 100) return json({ e: "bad request" }, 400);
+      if (a.lock > Date.now()) return json({ e: "Too many tries. Wait a minute" }, 429);
+      if ((await pbkdf2(b.p, a.salt)) !== a.hash) {
+        a.fail = (a.fail || 0) + 1;
+        if (a.fail >= 8) { a.lock = Date.now() + 60000; a.fail = 0; }
+        await this.ctx.storage.put(key, a);
+        return json({ e: "Wrong username or password" }, 401);
+      }
+      const t = rand();
+      a.tk = [...(a.tk || []), t].slice(-5);
+      a.fail = 0;
+      await this.ctx.storage.put(key, a);
+      return json({ t, d: a.d });
+    }
+
+    if (path === "/api/save") {
+      if (!a || typeof b.t !== "string" || !(a.tk || []).includes(b.t)) return json({ e: "bad token" }, 401);
+      const d = clean(b.d);
+      if (!d) return json({ e: "bad account data" }, 400);
+      if (d.v < (a.d.v | 0)) return json({ ok: 1, stale: 1 });
+      a.d = d;
+      await this.ctx.storage.put(key, a);
+      return json({ ok: 1 });
+    }
+    return json({ e: "not found" }, 404);
+  }
+}
 
 export class Social extends DurableObject {
   async fetch() {
